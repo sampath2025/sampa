@@ -1,0 +1,165 @@
+# Azure DevOps Pipeline for .NET Framework 4.8 WebAPI Solution
+# This pipeline builds, tests, provisions infrastructure, and deploys the solution
+
+trigger:
+  branches:
+    include:
+    - main
+    - develop
+  paths:
+    include:
+    - src/**
+    - infrastructure/**
+
+variables:
+  solution: 'src/WebApiExample.sln'
+  buildPlatform: 'Any CPU'
+  buildConfiguration: 'Release'
+  # Secrets should be moved to a Variable Group (e.g., 'Release-Secrets')
+  # IISAdminPassword and IISAdminUser are removed from here for security.
+
+  # Azure Service Connection Name
+  azureServiceConnection: 'MyAzureServiceConnection'
+  resourceGroupName: 'rg-webapi-dev'
+
+stages:
+- stage: Build
+  displayName: 'Build and Test'
+  jobs:
+  - job: BuildJob
+    displayName: 'Build Solution'
+    pool:
+      vmImage: 'windows-latest'
+    
+    steps:
+    - checkout: self
+      displayName: 'Checkout repository'
+    
+    - task: NuGetToolInstaller@1
+      displayName: 'Install NuGet'
+      inputs:
+        versionSpec: '>=5.x'
+    
+    - task: NuGetCommand@2
+      displayName: 'Restore NuGet packages'
+      inputs:
+        restoreSolution: '$(solution)'
+    
+    - task: VSBuild@1
+      displayName: 'Build solution'
+      inputs:
+        solution: '$(solution)'
+        msbuildArgs: '/p:DeployOnBuild=true /p:DeployDefaultTarget=WebPublish /p:WebPublishMethod=FileSystem /p:DeleteExistingFiles=True /p:publishUrl="$(Build.ArtifactStagingDirectory)\webapp"'
+        platform: '$(buildPlatform)'
+        configuration: '$(buildConfiguration)'
+        clean: true # Consider removing for faster incremental builds unless strictly necessary
+    
+    - task: VSTest@2
+      displayName: 'Run unit tests'
+      inputs:
+        platform: '$(buildPlatform)'
+        configuration: '$(buildConfiguration)'
+        testAssemblyVer2: |
+          **\*Tests.dll
+          !**\obj\**
+        codeCoverageEnabled: true
+    
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish web application artifact'
+      inputs:
+        PathtoPublish: '$(Build.ArtifactStagingDirectory)\webapp'
+        ArtifactName: 'webapp'
+
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish infrastructure artifact'
+      inputs:
+        PathtoPublish: 'infrastructure'
+        ArtifactName: 'infrastructure'
+
+- stage: Infrastructure
+  displayName: 'Provision Infrastructure'
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+  - job: DeployBicep
+    displayName: 'Deploy Bicep Template'
+    pool:
+      vmImage: 'windows-latest'
+    steps:
+    - download: current
+      artifact: infrastructure
+      displayName: 'Download infrastructure artifact'
+
+    - task: AzureCLI@2
+      displayName: 'Deploy Bicep to Azure'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        scriptType: 'pscore'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          az group create --name $(resourceGroupName) --location eastus
+          az deployment group create --resource-group $(resourceGroupName) --template-file $(Pipeline.Workspace)/infrastructure/main.bicep --parameters environmentType=dev
+
+- stage: DeployDev
+  displayName: 'Deploy to Development'
+  dependsOn: Infrastructure
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+  jobs:
+  - deployment: DeployDevelopment
+    displayName: 'Deploy to Dev Environment'
+    pool:
+      vmImage: 'windows-latest'
+    environment: 'Development'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: webapp
+            displayName: 'Download webapp artifact'
+          
+          # Retrieves the Web App name from the previous Bicep deployment output would be ideal, 
+          # but for simplicity assuming a known naming convention or passed as a variable.
+          # Here we use the standard Azure Web App task.
+          
+          - task: AzureRmWebAppDeployment@4
+            displayName: 'Deploy to Azure Web App (Dev)'
+            inputs:
+              ConnectionType: 'AzureRM'
+              azureSubscription: '$(azureServiceConnection)'
+              appType: 'webApp'
+              # In a real scenario, fetch this from the Bicep output or use a deterministic name
+              WebAppName: 'app-webapi-dev' 
+              packageForLinux: '$(Pipeline.Workspace)/webapp'
+
+- stage: DeployProd
+  displayName: 'Deploy to Production'
+  dependsOn: Build
+  # Note: Ideally Prod should also be provisioned via Bicep in a separate stage or env
+  condition: and(succeeded(), or(eq(variables['Build.SourceBranch'], 'refs/heads/main'), eq(variables['Build.SourceBranch'], 'refs/heads/master')))
+  jobs:
+  - deployment: DeployProduction
+    displayName: 'Deploy to Production'
+    pool:
+      vmImage: 'windows-latest' # Changed to windows-latest to use Azure App Service instead of on-prem IIS
+      # If staying with IIS, use Deployment Group:
+      # name: 'Default'
+    environment: 'Production'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            # Replaced brittle IIS copy with Azure App Service Deploy for consistency
+            # If IIS is MANDATORY, revert to IISWebAppDeploymentOnMachineGroup but use Deployment Groups properly
+          - download: current
+            artifact: webapp
+          
+          - task: AzureRmWebAppDeployment@4
+            displayName: 'Deploy to Azure Web App (Prod)'
+            inputs:
+              ConnectionType: 'AzureRM'
+              azureSubscription: '$(azureServiceConnection)'
+              appType: 'webApp'
+              WebAppName: 'app-webapi-prod'
+              packageForLinux: '$(Pipeline.Workspace)/webapp'
+
